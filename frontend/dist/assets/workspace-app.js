@@ -21,7 +21,44 @@ import {
 const basePath =
   document.querySelector('meta[name="nira-base"]')?.content ?? "";
 const personalWorkspace = "personal";
+const pluginWorkspace = "plugin-company";
 const currentLocation = () => location.pathname + location.search;
+
+function renderProjectList(
+  projects,
+  renderProject,
+  { groupByVendor, selectedProjectId, expandForFilter },
+) {
+  if (!groupByVendor) return projects.map(renderProject);
+
+  const groups = new Map();
+  projects.forEach((project, index) => {
+    const vendor = project.category?.trim() || "Uncategorized";
+    if (!groups.has(vendor)) groups.set(vendor, []);
+    groups.get(vendor).push({ project, index });
+  });
+
+  return Array.from(groups)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([vendor, entries]) => {
+      const initiallyOpen = !!expandForFilter ||
+        entries.some(({ project }) => project.id === selectedProjectId);
+      return elements.jsxs("details", {
+        className: "vendor-group",
+        open: initiallyOpen,
+        children: [
+          elements.jsxs("summary", {
+            title: vendor,
+            children: [
+              elements.jsx("span", { children: vendor }),
+              elements.jsx("small", { children: entries.length }),
+            ],
+          }),
+          entries.map(({ project, index }) => renderProject(project, index)),
+        ],
+      }, `${vendor}:${initiallyOpen}`);
+    });
+}
 
 function WorkspaceForm({ onCreated }) {
   const [name, setName] = React.useState("");
@@ -335,6 +372,7 @@ function WorkspaceApp() {
   }, [modal, issueId, projectId, workspaceKey]);
 
   const workspace = workspaces.find((item) => item.key === workspaceKey);
+  const groupByVendor = workspaceKey === pluginWorkspace;
   const visibleProjects = projects.filter(
     (item) => item.workspace_key === workspaceKey,
   );
@@ -343,7 +381,7 @@ function WorkspaceApp() {
     (item) =>
       (projectStatus === "all" || item.status === projectStatus) &&
       (!search ||
-        [item.name, item.key, item.description]
+        [item.name, item.key, item.description, groupByVendor ? item.category : ""]
           .join(" ")
           .toLowerCase()
           .includes(search.toLowerCase())),
@@ -509,7 +547,7 @@ function WorkspaceApp() {
                 elements.jsx(`div`, {
                   className: `project-nav`,
                   ref: projectNavigation,
-                  children: visibleProjects.map((e, t) =>
+                  children: renderProjectList(visibleProjects, (e, t) =>
                     elements.jsxs(
                       `button`,
                       {
@@ -541,7 +579,7 @@ function WorkspaceApp() {
                       },
                       e.id,
                     ),
-                  ),
+                  { groupByVendor, selectedProjectId: projectId }),
                 }),
                 elements.jsxs(`div`, {
                   className: `sidebar-footer`,
@@ -711,7 +749,7 @@ function WorkspaceApp() {
                                     children:
                                       project?.name ||
                                       {
-                                        portfolio: `Everything, in view.`,
+                                        portfolio: groupByVendor ? workspace?.name ?? `Workspace` : `Everything, in view.`,
                                         board: `Move work forward.`,
                                         list: `All issues.`,
                                       }[view],
@@ -888,7 +926,7 @@ function WorkspaceApp() {
                                         className: `project-table-head`,
                                         children: [
                                           elements.jsx(`span`, {
-                                            children: `PROJECT`,
+                                            children: groupByVendor ? `VENDOR / PROJECT` : `PROJECT`,
                                           }),
                                           elements.jsx(`span`, {
                                             children: `STATUS`,
@@ -902,7 +940,7 @@ function WorkspaceApp() {
                                           elements.jsx(`span`, {}),
                                         ],
                                       }),
-                                      filteredProjects.map((e, t) =>
+                                      renderProjectList(filteredProjects, (e, t) =>
                                         elements.jsxs(
                                           `button`,
                                           {
@@ -978,7 +1016,7 @@ function WorkspaceApp() {
                                           },
                                           e.id,
                                         ),
-                                      ),
+                                      { groupByVendor, expandForFilter: !!search || projectStatus !== "all" }),
                                       !filteredProjects.length &&
                                         elements.jsx(Empty, {
                                           title: `No matching projects`,
