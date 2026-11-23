@@ -48,6 +48,12 @@ class Workspace(Base):
     name = Column(String(80), nullable=False)
 
 
+class ProjectKey(Base):
+    __tablename__ = 'project_keys'
+    key = Column(String(16), primary_key=True)
+    project_id = Column(String(36), ForeignKey('projects.id'), nullable=False, index=True)
+
+
 class ProjectWorkspace(Base):
     __tablename__ = 'project_workspaces'
     project_id = Column(String(36), ForeignKey('projects.id'), primary_key=True)
@@ -131,6 +137,16 @@ def choice(value,choices,field):
     if value not in choices: raise DomainError(f'Invalid {field}')
     return value
 
+def clean_project_key(value):
+    key = clean_text(value, 16, 'key', True).upper()
+    if not re.fullmatch(r'[A-Z][A-Z0-9_]{1,15}', key):
+        raise DomainError('Project key: 2–16 uppercase letters, digits or underscore')
+    return key
+
+def project_key_matches(key):
+    owner = select(ProjectKey.project_id).where(ProjectKey.key == key).scalar_subquery()
+    return or_(Project.key == key, Project.id == owner)
+
 def serialize(row):
     result={c.name:getattr(row,c.name) for c in row.__table__.columns}
     if 'labels' in result: result['labels']=json.loads(result['labels'])
@@ -157,6 +173,21 @@ class Store:
             if error.status != 409:
                 raise
             self.initialize_workspaces()
+        try:
+            self.initialize_project_keys()
+        except DomainError as error:
+            if error.status != 409:
+                raise
+            self.initialize_project_keys()
+
+    def initialize_project_keys(self):
+        with self.tx() as s:
+            # Keep all current and former keys in one unique namespace.
+            missing = select(Project.key, Project.id).outerjoin(
+                ProjectKey, Project.key == ProjectKey.key,
+            ).where(ProjectKey.key.is_(None))
+            for key, project_id in s.execute(missing):
+                s.add(ProjectKey(key=key, project_id=project_id))
 
     def initialize_workspaces(self):
         with self.tx() as s:
@@ -178,7 +209,7 @@ class Store:
                 with s.begin(): yield s
             except IntegrityError as e: raise DomainError('A record with that key already exists',409) from e
     def project(self,s,ref,lock=False):
-        statement=select(Project).where(or_(Project.id==ref,Project.key==ref))
+        statement=select(Project).where(or_(Project.id==ref,project_key_matches(ref)))
         if lock: statement=statement.with_for_update()
         p=s.scalar(statement)
         if not p: raise DomainError('Project not found',404)
@@ -186,7 +217,7 @@ class Store:
     def issue(self,s,ref,lock=False):
         statement=select(Issue).where(Issue.id==ref)
         if re.fullmatch(r'[A-Z][A-Z0-9_]{1,15}-\d+',ref):
-            key,number=ref.rsplit('-',1);statement=select(Issue).join(Project).where(Project.key==key,Issue.number==int(number))
+            key,number=ref.rsplit('-',1);statement=select(Issue).join(Project).where(project_key_matches(key),Issue.number==int(number))
         if lock: statement=statement.with_for_update()
         i=s.scalar(statement)
         if not i: raise DomainError('Issue not found',404)
@@ -232,9 +263,8 @@ class Store:
     def create_project(self,data,actor='Evan'):
         allowed={'key','name','description','status','category','owner','source','source_key','workspace_key'}
         if set(data)-allowed: raise DomainError('Unknown project fields')
-        key=clean_text(data.get('key',''),16,'key',True).upper()
+        key=clean_project_key(data.get('key',''))
         if data.get('source_key') is not None:clean_text(data['source_key'],180,'source_key',True)
-        if not re.fullmatch(r'[A-Z][A-Z0-9_]{1,15}',key): raise DomainError('Project key: 2–16 uppercase letters, digits or underscore')
         values={'key':key,'name':clean_text(data.get('name',''),160,'name',True),'description':clean_text(data.get('description',''),40000,'description'),'status':choice(data.get('status','active'),PROJECT_STATUSES,'status'),'category':clean_text(data.get('category','Product'),40,'category'),'owner':clean_text(data.get('owner','Evan'),80,'owner'),'source':clean_text(data.get('source',''),20000,'source'),'source_key':data.get('source_key')}
         with self.tx() as s:
             if values['source_key']:
@@ -245,6 +275,7 @@ class Store:
             p = Project(**values)
             s.add(p)
             s.flush()
+            s.add(ProjectKey(key=p.key, project_id=p.id))
             s.add(ProjectWorkspace(project_id=p.id, workspace_key=workspace.key))
             self.log(s, p.id, 'project_created', p.name, actor)
             return {**serialize(p), 'workspace_key': workspace.key}
@@ -281,13 +312,22 @@ class Store:
                     'next_issue': summary(next_issue) if next_issue else None}
     def update_project(self,ref,data,version,actor='Evan'):
         if not isinstance(version,int): raise DomainError('expected_version required')
-        if set(data)-{'name','description','status','category','owner','source','workspace_key'}:raise DomainError('Unknown project fields')
+        if set(data)-{'key','name','description','status','category','owner','source','workspace_key'}:raise DomainError('Unknown project fields')
         with self.tx() as s:
             p=self.project(s,ref,True)
             if p.version!=version:raise DomainError('Project changed; reload before saving',409)
             limits={'name':160,'description':40000,'source':20000,'category':40,'owner':80}
             for k,v in data.items():
-                if k == 'workspace_key':
+                if k == 'key':
+                    key = clean_project_key(v)
+                    if key != p.key:
+                        claim = s.get(ProjectKey, key)
+                        if claim is None:
+                            s.add(ProjectKey(key=key, project_id=p.id))
+                        elif claim.project_id != p.id:
+                            raise DomainError('A record with that key already exists', 409)
+                        p.key = key
+                elif k == 'workspace_key':
                     workspace = self.workspace(s, v)
                     membership = s.get(ProjectWorkspace, p.id)
                     if membership:
@@ -349,14 +389,14 @@ class Store:
                 match = re.fullmatch(r'([A-Za-z][A-Za-z0-9_]{1,15})-([0-9]{1,18})', exact_key)
                 if not match:
                     raise DomainError("Invalid issue key")
-                st = st.where(Project.key == match[1].upper(), Issue.number == int(match[2]))
+                st = st.where(project_key_matches(match[1].upper()), Issue.number == int(match[2]))
             if summary is not None:
                 st = st.where(Issue.title.contains(summary, autoescape=True))
             if q:
                 pattern='%'+q.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%'
                 criteria=or_(Issue.title.like(pattern,escape='\\'),Issue.description.like(pattern,escape='\\'),Project.name.like(pattern,escape='\\'))
                 match=re.fullmatch(r'([A-Za-z][A-Za-z0-9_]{1,15})-(\d+)',q)
-                if match:criteria=or_(criteria,and_(Project.key==match.group(1).upper(),Issue.number==int(match.group(2))))
+                if match:criteria=or_(criteria,and_(project_key_matches(match.group(1).upper()),Issue.number==int(match.group(2))))
                 st=st.where(criteria)
             total=s.scalar(select(func.count()).select_from(st.subquery()))
             rows=s.execute(st.order_by(Issue.updated_at.desc(),Issue.id).offset(offset).limit(limit))

@@ -93,7 +93,7 @@ def create_app(config):
         writable();return store.update_issue(issue,changes,expected_version,actor='MCP')
     @mcp.tool(annotations=write_annotation)
     def update_project(project:str,expected_version:int,changes:dict)->dict:
-        """Update project state, description or workspace_key with optimistic version protection."""
+        """Update a project with version protection. Renamed keys remain usable as aliases."""
         writable();return store.update_project(project,changes,expected_version,actor='MCP')
     @mcp.tool(annotations=write_annotation)
     def add_comment(issue:str,body:str)->dict:
