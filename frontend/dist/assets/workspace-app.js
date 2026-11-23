@@ -96,6 +96,7 @@ function WorkspaceApp() {
   const [createProjectId, setCreateProjectId] = React.useState(null);
   const [issueId, setIssueId] = React.useState(null);
   const [copyResult, setCopyResult] = React.useState(null);
+  const [luckyMessage, setLuckyMessage] = React.useState("");
   const [error, setError] = React.useState("");
   const [loadingIssues, setLoadingIssues] = React.useState(false);
   const [movingProject, setMovingProject] = React.useState(false);
@@ -147,6 +148,18 @@ function WorkspaceApp() {
     changeLocation(`${basePath}/browse/issue/${encodeURIComponent(ref)}`);
   }
 
+  function openLuckyIssue() {
+    const eligible = visibleIssues.filter(
+      ({ status }) => status === "ready" || status === "in_progress",
+    );
+    if (!eligible.length) {
+      setLuckyMessage("No Ready or In progress tickets match these filters.");
+      return;
+    }
+    const chosen = eligible[Math.floor(Math.random() * eligible.length)];
+    openIssue(chosen.id);
+  }
+
   function closeIssue() {
     navigate(projectId);
   }
@@ -178,6 +191,7 @@ function WorkspaceApp() {
 
   async function loadIssues(signal) {
     setLoadingIssues(true);
+    setLuckyMessage("");
     try {
       const query = new URLSearchParams({
         workspace: workspaceKey,
@@ -1109,6 +1123,14 @@ function WorkspaceApp() {
                                       elements.jsxs(`div`, {
                                         className: `toolbar-right`,
                                         children: [
+                                          elements.jsx("button", {
+                                            type: "button",
+                                            className: "ghost lucky-issue",
+                                            disabled:
+                                              loadingIssues || loadedIssueScope !== issueScope,
+                                            onClick: openLuckyIssue,
+                                            children: "I’m Feeling Lucky",
+                                          }),
                                           elements.jsxs(`span`, {
                                             children: [
                                               visibleIssueCount,
@@ -1149,6 +1171,13 @@ function WorkspaceApp() {
                                       className: `muted`,
                                       "aria-live": `polite`,
                                       children: `Updating…`,
+                                    }),
+                                  luckyMessage &&
+                                    loadedIssueScope === issueScope &&
+                                    elements.jsx("p", {
+                                      className: "muted",
+                                      role: "status",
+                                      children: luckyMessage,
                                     }),
                                   view === `board`
                                     ? elements.jsx(`div`, {

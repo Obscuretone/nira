@@ -49,6 +49,19 @@
   overflow-wrap: anywhere;
 }
 .project-summary { flex-wrap: wrap; }
+.issue-toolbar .toolbar-right { flex-wrap: wrap; }
+.issue-toolbar .lucky-issue {
+  flex: none;
+  min-height: 32px;
+  padding-inline: 10px;
+  color: #49366b;
+  background: #fff;
+  border: 1px solid #ded5e8;
+  border-radius: 7px;
+  font-size: 12px;
+}
+.issue-toolbar .lucky-issue:hover:not(:disabled) { background: #f4eef9; }
+.issue-toolbar .lucky-issue:focus-visible { outline: 2px solid #7657b4; outline-offset: 2px; }
 
 @media (max-width: 800px) {
   .sidebar { overflow: hidden; }
@@ -91,6 +104,7 @@
   .search { min-width: 0; max-width: 100%; }
   .search input { width: min(28vw, 110px); }
   .page-heading, .portfolio-toolbar, .issue-toolbar { flex-wrap: wrap; }
+  .issue-toolbar .lucky-issue { min-height: 44px; }
   .project-table-head, .project-table-row { grid-template-columns: minmax(0, 1fr) max-content 14px; padding-inline: 9px; gap: 7px; }
   .project-name { min-width: 0; }
   .project-name strong, .issues-table-row strong { overflow-wrap: anywhere; }
