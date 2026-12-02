@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from backend.app import create_app, digest, password_hash
-from backend.store import Issue, Project, Store, Token
+from backend.store import DomainError, Issue, Project, Store, Token
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -44,6 +44,69 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(store.get_issue('FIELD-1')['workspace_key'], 'personal')
         self.assertEqual(store.get_issue('FIELD-1')['id'], issue_id)
         self.assertEqual(store.list_projects('plugin-company'), [])
+
+        reloaded = store.get_project('FIELD')
+        renamed = store.update_project('FIELD', {'key': 'FIELDNEXT'}, reloaded['version'])
+        self.assertEqual(renamed['id'], reloaded['id'])
+        store.initialize()
+        self.assertEqual(store.get_issue('FIELD-1')['key'], 'FIELDNEXT-1')
+
+    def test_project_key_rename_preserves_identity_and_addresses(self):
+        app = create_app(self.config)
+        store = app.state.store
+        self.addCleanup(store.engine.dispose)
+        raw_token = 'project-key-read-fixture'
+        with store.tx() as database:
+            database.add(Token(name='Read only', digest=digest(raw_token), scope='read'))
+        project = store.create_project({'key': 'PAYMENTS', 'name': 'Crypto checkout'})
+        other = store.create_project({'key': 'COMMERCE', 'name': 'Rare Prose commerce'})
+        parent = store.create_issue('PAYMENTS', {'title': 'Checkout'})
+        child = store.create_issue('PAYMENTS', {'title': 'Reconcile', 'parent_id': parent['id']})
+        external = store.create_issue('COMMERCE', {'title': 'Card payments'})
+        store.add_comment('PAYMENTS-2', 'Synthetic history')
+        store.link_issues('PAYMENTS-2', external['key'])
+        before = store.get_issue(child['id'])
+
+        with TestClient(app, base_url='http://localhost') as client:
+            path = '/api/projects/PAYMENTS'
+            request = {'key': 'cryptopay', 'expected_version': project['version']}
+            read_headers = {'Authorization': f'Bearer {raw_token}'}
+            self.assertEqual(client.patch(path, headers=read_headers, json=request).status_code, 403)
+            login = client.post('/api/login', json={'username': 'owner', 'password': 'workspace-fixture'})
+            headers = {'X-CSRF-Token': login.json()['csrf']}
+            for key, status in (('not-valid', 400), ('COMMERCE', 409)):
+                response = client.patch(path, headers=headers, json={**request, 'key': key})
+                self.assertEqual(response.status_code, status)
+            response = client.patch(path, headers=headers, json=request)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['id'], project['id'])
+            self.assertEqual(client.patch(path, headers=headers, json=request).status_code, 409)
+            for key in ('PAYMENTS', 'CRYPTOPAY', project['id']):
+                opened = client.get(f'/api/projects/{key}').json()
+                self.assertEqual((opened['id'], opened['key']), (project['id'], 'CRYPTOPAY'))
+            for key in ('PAYMENTS-2', 'CRYPTOPAY-2', child['id']):
+                opened = client.get(f'/api/issues/{key}').json()
+                self.assertEqual((opened['id'], opened['key']), (child['id'], 'CRYPTOPAY-2'))
+                self.assertEqual(client.get(f'/browse/issue/{key}').status_code, 200)
+
+        after = store.get_issue(child['id'])
+        self.assertEqual(after['comments'], before['comments'])
+        self.assertEqual(after['activity'], before['activity'])
+        self.assertEqual(after['links'], before['links'])
+        self.assertEqual(after['parent_id'], parent['id'])
+        self.assertEqual(store.get_issue('PAYMENTS-1')['subtasks'][0]['key'], 'CRYPTOPAY-2')
+        self.assertEqual(store.list_issues(q='PAYMENTS-2')['items'][0]['id'], child['id'])
+        self.assertEqual(store.list_issues(exact_key='PAYMENTS-2')['items'][0]['id'], child['id'])
+        self.assertEqual(store.list_issues(project='PAYMENTS')['total'], 2)
+        with self.assertRaises(DomainError) as conflict:
+            store.create_project({'key': 'PAYMENTS', 'name': 'Ambiguous project'})
+        self.assertEqual(conflict.exception.status, 409)
+        with self.assertRaises(DomainError) as conflict:
+            store.update_project(other['id'], {'key': 'PAYMENTS'}, other['version'])
+        self.assertEqual(conflict.exception.status, 409)
+        renamed = store.get_project(project['id'])
+        store.update_project(project['id'], {'key': 'PAYMENTS'}, renamed['version'])
+        self.assertEqual(store.get_issue('CRYPTOPAY-2')['key'], 'PAYMENTS-2')
 
     def test_direct_issue_uses_workspace_shell_after_sign_in(self):
         self.config['path_prefix'] = '/nira'
