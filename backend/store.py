@@ -143,7 +143,11 @@ def clean_project_key(value):
         raise DomainError('Project key: 2–16 uppercase letters, digits or underscore')
     return key
 
+PROJECT_KEY_REF = re.compile(r'[A-Za-z][A-Za-z0-9_]{1,15}')
+ISSUE_KEY_REF = re.compile(r'([A-Za-z][A-Za-z0-9_]{1,15})-(\d{1,9})')
+
 def project_key_matches(key):
+    key = key.upper() if PROJECT_KEY_REF.fullmatch(key) else key
     owner = select(ProjectKey.project_id).where(ProjectKey.key == key).scalar_subquery()
     return or_(Project.key == key, Project.id == owner)
 
@@ -216,8 +220,8 @@ class Store:
         return p
     def issue(self,s,ref,lock=False):
         statement=select(Issue).where(Issue.id==ref)
-        if re.fullmatch(r'[A-Z][A-Z0-9_]{1,15}-\d+',ref):
-            key,number=ref.rsplit('-',1);statement=select(Issue).join(Project).where(project_key_matches(key),Issue.number==int(number))
+        if match := ISSUE_KEY_REF.fullmatch(ref):
+            statement=select(Issue).join(Project).where(project_key_matches(match[1]),Issue.number==int(match[2]))
         if lock: statement=statement.with_for_update()
         i=s.scalar(statement)
         if not i: raise DomainError('Issue not found',404)

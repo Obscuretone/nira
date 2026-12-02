@@ -167,8 +167,10 @@ function WorkspaceApp() {
     if (nextView !== (nextProject ? "list" : "portfolio"))
       params.set("view", nextView);
     if (query) params.set("q", query);
+    const projectRef =
+      projects.find((item) => item.id === nextProject)?.key ?? nextProject;
     const path = nextProject
-      ? `/browse/project/${encodeURIComponent(nextProject)}`
+      ? `/browse/project/${encodeURIComponent(projectRef)}`
       : "/";
     return basePath + path + (params.size ? `?${params}` : "");
   }
@@ -184,7 +186,8 @@ function WorkspaceApp() {
   }
 
   function openIssue(ref) {
-    changeLocation(`${basePath}/browse/issue/${encodeURIComponent(ref)}`);
+    const key = visibleIssues.find((item) => item.id === ref)?.key ?? ref;
+    changeLocation(`${basePath}/browse/issue/${encodeURIComponent(key)}`);
   }
 
   function openLuckyIssue() {
@@ -210,7 +213,7 @@ function WorkspaceApp() {
 
   async function copyIssueLink() {
     try {
-      await navigator.clipboard.writeText(location.origin + route.split("?")[0]);
+      await navigator.clipboard.writeText(location.origin + location.pathname);
       setCopyResult({ route, message: "Link copied" });
     } catch {
       setCopyResult({ route, message: "Copy the URL from the address bar" });
@@ -314,6 +317,11 @@ function WorkspaceApp() {
             signal: controller.signal,
           }));
         if (controller.signal.aborted) return;
+        if (record?.key && match[2] !== record.key) {
+          // Show the current key, like Jira, for UUID, lowercase or former-key links.
+          const canonical = `${basePath}/browse/${match[1]}/${encodeURIComponent(record.key)}${link.search}`;
+          if (route === currentLocation()) history.replaceState(null, "", canonical);
+        }
         setWorkspaceKey(record?.workspace_key ?? workspace);
         setProjectId(record ? (record.project_id ?? record.id) : null);
         setIssueId(match?.[1] === "issue" ? record.id : null);

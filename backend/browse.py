@@ -119,6 +119,12 @@ def browse_project(project, prefix):
 {next_issue}{issue_list('Epics', project['epics'])}''', prefix)
 
 
+def browse_not_found(message, prefix):
+    return document(message, f'''<h1>{escape(message)}</h1>
+<p>Check the key in the link. Renamed projects still answer to their former keys.</p>
+<p><a href="{escape(prefix)}/">Open the Nira workspace</a></p>''', prefix)
+
+
 def browse_issue(issue, prefix):
     resolution = '<h2>Resolution</h2>' + render_markdown(issue['resolution']) if issue['resolution'] else ''
     return document(issue['title'], f'''<p class="record-crumb"><a href="{escape(issue['project_url'])}">{escape(issue['project_name'])}</a></p>
