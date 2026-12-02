@@ -7,7 +7,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from backend.app import create_app, digest, password_hash
-from backend.store import DomainError, Issue, Project, Store, Token
+from backend.store import DomainError, Issue, Project, Release, Store, Token
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -49,6 +49,7 @@ class WorkspaceTests(unittest.TestCase):
         store = Store(self.config['database_url'])
         self.addCleanup(store.engine.dispose)
         Project.__table__.create(store.engine)
+        Release.__table__.create(store.engine)
         Issue.__table__.create(store.engine)
         with store.tx() as database:
             personal = Project(key='HOME', name='Household')

@@ -72,9 +72,13 @@ def create_app(config):
         """Read a project by key or stable ID, with its brief, issue counts, epics and next open issue."""
         return project_detail(project)
     @mcp.tool(annotations=read_annotation)
-    def search_issues(project:str|None=None,status:str|None=None,query:str='',limit:int=100,offset:int=0,workspace:str|None=None)->dict:
-        """Search project issues; page through results using limit and offset."""
-        return store.list_issues(project,status,query,limit,offset,workspace)
+    def list_releases(project:str)->list[dict]:
+        """List target releases belonging to a project."""
+        return store.list_releases(project)
+    @mcp.tool(annotations=read_annotation)
+    def search_issues(project:str|None=None,status:str|None=None,query:str='',limit:int=100,offset:int=0,workspace:str|None=None,release_id:str|None=None)->dict:
+        """Search issues with optional workspace, project, status, and release filters."""
+        return store.list_issues(project,status,query,limit,offset,workspace,release_id=release_id)
     @mcp.tool(annotations=read_annotation)
     def get_issue(issue:str)->dict:
         """Read an issue by key (EMH-1) or ID, including subtasks, comments and activity."""
@@ -89,12 +93,22 @@ def create_app(config):
             data['workspace_key'] = workspace_key
         return store.create_project(data, actor='MCP')
     @mcp.tool(annotations=write_annotation)
-    def create_issue(project:str,title:str,description:str='',priority:str='medium',type:str='task',status:str='backlog',parent_id:str|None=None,due_date:str|None=None,request_key:str|None=None)->dict:
+    def create_release(project:str,name:str,docs_url:str|None=None)->dict:
+        """Create a target release with optional HTTPS documentation."""
+        writable()
+        return store.create_release(project, {'name':name, 'docs_url':docs_url}, actor='MCP')
+    @mcp.tool(annotations=write_annotation)
+    def update_release(project:str,release_id:str,expected_version:int,changes:dict)->dict:
+        """Edit a project release using its current version. Set docs_url to null to clear it."""
+        writable()
+        return store.update_release(project, release_id, changes, expected_version, actor='MCP')
+    @mcp.tool(annotations=write_annotation)
+    def create_issue(project:str,title:str,description:str='',priority:str='medium',type:str='task',status:str='backlog',parent_id:str|None=None,due_date:str|None=None,request_key:str|None=None,release_id:str|None=None)->dict:
         """Create an issue or child task. request_key makes retries idempotent."""
-        writable();return store.create_issue(project,dict(title=title,description=description,priority=priority,type=type,status=status,parent_id=parent_id,due_date=due_date,source_key='mcp:'+request_key if request_key else None),actor='MCP')
+        writable();return store.create_issue(project,dict(title=title,description=description,priority=priority,type=type,status=status,parent_id=parent_id,due_date=due_date,release_id=release_id,source_key='mcp:'+request_key if request_key else None),actor='MCP')
     @mcp.tool(annotations=write_annotation)
     def update_issue(issue:str,expected_version:int,changes:dict)->dict:
-        """Update fields using the version returned by get_issue; conflicts require a fresh read."""
+        """Update fields using the version returned by get_issue. Set release_id to null to clear it."""
         writable();return store.update_issue(issue,changes,expected_version,actor='MCP')
     @mcp.tool(annotations=write_annotation)
     def update_project(project:str,expected_version:int,changes:dict)->dict:
@@ -322,8 +336,18 @@ def create_app(config):
     @app.patch('/api/projects/{project}')
     async def project_update(project:str,request:Request):
         d=await request.json();version=d.pop('expected_version',None);return store.update_project(project,d,version)
+    @app.get('/api/projects/{project}/releases')
+    def releases(project:str):return store.list_releases(project)
+    @app.post('/api/projects/{project}/releases',status_code=201)
+    async def new_release(project:str,request:Request):return store.create_release(project,await request.json())
+    @app.patch('/api/projects/{project}/releases/{release_id}')
+    async def release_update(project:str,release_id:str,request:Request):
+        data=await request.json()
+        version=data.pop('expected_version',None)
+        return store.update_release(project,release_id,data,version)
     @app.get('/api/issues')
-    def issues(project:str|None=None,status:str|None=None,q:str='',limit:int=200,offset:int=0,workspace:str|None=None):return store.list_issues(project,status,q,limit,offset,workspace)
+    def issues(project:str|None=None,status:str|None=None,q:str='',limit:int=200,offset:int=0,workspace:str|None=None,release_id:str|None=None):
+        return store.list_issues(project,status,q,limit,offset,workspace,release_id=release_id)
     @app.get('/api/record-summaries')
     def record_summaries(project: list[UUID] = Query(default=[]), issue: list[UUID] = Query(default=[])):
         if not 1 <= len(project) + len(issue) <= 100:

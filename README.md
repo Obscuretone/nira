@@ -79,3 +79,9 @@ breaks. The compatibility API uses the same projects, issues and statuses as the
 Use the sidebar’s Workspace menu to switch or create a workspace. New projects belong to the selected workspace. In a project, use the Project workspace menu to move it and its issues. Workspace grouping uses the existing owner and delegated-token access model.
 
 At startup Nira creates the Personal and Plugin company workspaces. Existing projects categorized as Plugin business go into Plugin company. Other existing projects appear in Personal until moved. Issue IDs and links survive workspace changes. Signed-in browser users opening a direct project or issue link see the same sidebar as regular navigation.
+
+## Project releases
+
+Use the release controls in a project to create a release, give it a name such as `v1`, and optionally link its documentation page. Use the release filter to see the issues targeting that release. On an issue, **Target release** can be set, changed, or cleared independently of its epic and due date.
+
+Nira adds the release table and optional issue assignment at startup. Back up an existing database before upgrading.

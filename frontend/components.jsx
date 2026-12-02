@@ -376,6 +376,142 @@ function ProjectForm({ onCreated, workspaceKey }) {
     </form>
   );
 }
+function releaseDocsLink(value) {
+  if (!value || /\s/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password
+      ? url.href
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function ProjectReleases({
+  releases, releaseId, loading, error, onFilter, onCreate, onEdit, onRetry,
+}) {
+  const selected = releases.find((release) => release.id === releaseId);
+  const docs = releaseDocsLink(selected?.docs_url);
+  return (
+    <section className="project-releases" aria-label="Project releases">
+      <h2>Releases</h2>
+      <select
+        aria-label="Filter issues by release"
+        value={releaseId ?? ""}
+        disabled={loading || Boolean(error) || !releases.length}
+        onChange={(event) => onFilter(event.target.value || null)}
+      >
+        <option value="">All releases</option>
+        {releases.map((release) => (
+          <option key={release.id} value={release.id}>{release.name}</option>
+        ))}
+      </select>
+      {docs && (
+        <a className="linkbtn release-docs" href={docs} target="_blank" rel="noopener noreferrer">
+          Open Nonfluence page <Icon name="arrow" size={14} />
+        </a>
+      )}
+      {selected && (
+        <button className="linkbtn" type="button" disabled={loading} onClick={() => onEdit(selected)}>
+          Edit release
+        </button>
+      )}
+      <button className="secondary new-release" type="button" disabled={loading} onClick={onCreate}>
+        <Icon name="plus" size={16} /> New release
+      </button>
+      {error && (
+        <p className="error release-error" role="alert">
+          {error} <button type="button" onClick={onRetry}>Retry</button>
+        </p>
+      )}
+    </section>
+  );
+}
+
+function ReleaseForm({ project, release, onSaved, onReloaded }) {
+  const [version, setVersion] = useState(release?.version),
+    [name, setName] = useState(release?.name ?? ""),
+    [docsUrl, setDocsUrl] = useState(release?.docs_url ?? ""),
+    [error, setError] = useState(null),
+    [busy, setBusy] = useState(false);
+  const path = `/projects/${project}/releases`;
+
+  async function save(event) {
+    event.preventDefault();
+    const link = docsUrl.trim();
+    if (link && !releaseDocsLink(link)) {
+      setError(Error("Enter a complete HTTPS URL for the Nonfluence page."));
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const fields = { name: name.trim(), docs_url: link || null };
+      const saved = release
+        ? await api(`${path}/${release.id}`, send("PATCH", { ...fields, expected_version: version }))
+        : await api(path, send("POST", fields));
+      onSaved(saved);
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function reload() {
+    setBusy(true);
+    setError(null);
+    try {
+      const current = (await api(path)).find((item) => item.id === release.id);
+      if (!current) throw Error("This release could not be found.");
+      setVersion(current.version);
+      setName(current.name);
+      setDocsUrl(current.docs_url ?? "");
+      onReloaded(current);
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="stack" onSubmit={save}>
+      <label>
+        Version label
+        <input
+          autoFocus
+          required
+          maxLength={120}
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+        />
+      </label>
+      <label>
+        Nonfluence page URL (optional)
+        <input
+          type="url"
+          maxLength={2048}
+          value={docsUrl}
+          onChange={(event) => setDocsUrl(event.target.value)}
+        />
+      </label>
+      {error && (
+        <p className="error" role="alert">
+          {error.message}{" "}
+          {release && error.status === 409 && (
+            <button type="button" onClick={reload}>Reload</button>
+          )}
+        </p>
+      )}
+      <button className="primary" disabled={busy || !name.trim()}>
+        {busy ? "Saving…" : release ? "Save release" : "Create release"}
+      </button>
+    </form>
+  );
+}
+
 function TaskRow({ task, onSelect, onToggle }) {
   return (
     <div className="subtask-row">
@@ -395,20 +531,24 @@ function TaskRow({ task, onSelect, onToggle }) {
     </div>
   );
 }
-function IssueDetail({ id, close, onChange, onSelect, inline = false }) {
+function IssueDetail({
+  id, close, onChange, onSelect, inline = false,
+  releases = [], releasesLoading = false, releasesError = "", onRetryReleases,
+}) {
   const [t, setT] = useState(null),
     [error, setError] = useState(""),
     [comment, setComment] = useState(""),
     [editing, setEditing] = useState(false),
     [draft, setDraft] = useState({}),
+    [assigningRelease, setAssigningRelease] = useState(false),
     [tab, setTab] = useState("details"),
     [linkTarget, setLinkTarget] = useState(""),
     [linkKind, setLinkKind] = useState("related");
-  async function load() {
+  async function load(preserveDraft = false) {
     try {
       const r = await api("/issues/" + id);
       setT(r);
-      setDraft(r);
+      if (!preserveDraft) setDraft(r);
       setError("");
     } catch (e) {
       setError(e.message);
@@ -419,16 +559,24 @@ function IssueDetail({ id, close, onChange, onSelect, inline = false }) {
     setEditing(false);
     setTab("details");
   }, [id]);
-  async function patch(changes, issue = t) {
+  async function patch(changes, issue = t, preserveDraft = false) {
     try {
       await api(
         "/issues/" + issue.id,
         send("PATCH", { ...changes, expected_version: issue.version }),
       );
-      await load();
+      await load(preserveDraft);
       await onChange();
     } catch (e) {
       setError(e.message);
+    }
+  }
+  async function assignRelease(value) {
+    setAssigningRelease(true);
+    try {
+      await patch({ release_id: value || null }, t, editing);
+    } finally {
+      setAssigningRelease(false);
     }
   }
   const Container = inline ? "article" : "aside";
@@ -456,7 +604,7 @@ function IssueDetail({ id, close, onChange, onSelect, inline = false }) {
         </header>
         {error && (
           <p className="error notice" role="alert">
-            {error} <button onClick={load}>Reload</button>
+            {error} <button onClick={() => load()}>Reload</button>
           </p>
         )}
         {t && (
@@ -520,7 +668,30 @@ function IssueDetail({ id, close, onChange, onSelect, inline = false }) {
                   onChange={(e) => patch({ due_date: e.target.value || null })}
                 />
               </label>
+              <label>
+                Target release
+                <select
+                  value={t.release_id ?? ""}
+                  disabled={releasesLoading || Boolean(releasesError) || assigningRelease}
+                  onChange={(event) => assignRelease(event.target.value)}
+                >
+                  <option value="">No target release</option>
+                  {t.release_id && !releases.some((release) => release.id === t.release_id) && (
+                    <option value={t.release_id} disabled>
+                      {releasesLoading ? "Loading release…" : "Unavailable release"}
+                    </option>
+                  )}
+                  {releases.map((release) => (
+                    <option key={release.id} value={release.id}>{release.name}</option>
+                  ))}
+                </select>
+              </label>
             </div>
+            {releasesError && (
+              <p className="error notice" role="alert">
+                {releasesError} <button type="button" onClick={onRetryReleases}>Retry releases</button>
+              </p>
+            )}
             <nav className="tabs">
               <button
                 className={tab === "details" ? "selected" : ""}
@@ -901,6 +1072,8 @@ export {
   Empty,
   Login,
   ProjectForm,
+  ProjectReleases,
+  ReleaseForm,
   TaskForm as IssueForm,
   Modal,
   IssueDetail as IssueDetails,

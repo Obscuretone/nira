@@ -7,7 +7,9 @@ import json
 import re
 import uuid
 from contextlib import contextmanager
-from sqlalchemy import create_engine, Column, String, Text, Integer, ForeignKey, UniqueConstraint, select, func, or_, and_, event, update
+from urllib.parse import urlsplit
+from sqlalchemy import create_engine, Column, String, Text, Integer, ForeignKey, UniqueConstraint, select, func, or_, and_, event, inspect, update
+from sqlalchemy.schema import CreateTable
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.mysql import LONGTEXT
@@ -60,12 +62,23 @@ class ProjectWorkspace(Base):
     workspace_key = Column(String(48), ForeignKey('workspaces.key'), nullable=False, index=True)
 
 
+class Release(Base):
+    __tablename__ = 'releases'
+    id = Column(String(36), primary_key=True, default=uid)
+    project_id = Column(String(36), ForeignKey('projects.id'), nullable=False)
+    name = Column(String(120), nullable=False)
+    docs_url = Column(String(2048))
+    version = Column(Integer, nullable=False, default=1)
+    __table_args__ = (UniqueConstraint('project_id', 'name'),)
+
+
 class Issue(Base):
     __tablename__='issues'
     id=Column(String(36),primary_key=True,default=uid)
     project_id=Column(String(36),ForeignKey('projects.id'),nullable=False,index=True)
     number=Column(Integer,nullable=False)
     parent_id=Column(String(36),ForeignKey('issues.id'),index=True)
+    release_id=Column(String(36),ForeignKey('releases.id',name='fk_issues_release'),index=True)
     title=Column(String(240),nullable=False)
     description=Column(LARGE_TEXT,nullable=False,default='')
     status=Column(String(24),nullable=False,default='backlog',index=True)
@@ -143,6 +156,23 @@ def clean_project_key(value):
         raise DomainError('Project key: 2–16 uppercase letters, digits or underscore')
     return key
 
+def release_docs_url(value):
+    if value is None:
+        return None
+    value = clean_text(value, 2048, 'release documentation URL')
+    if not value:
+        return None
+    if any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in value) or '\\' in value:
+        raise DomainError('Release documentation URL must be an absolute HTTPS URL')
+    try:
+        url = urlsplit(value)
+        port = url.port
+    except ValueError as error:
+        raise DomainError('Release documentation URL must be an absolute HTTPS URL') from error
+    if url.scheme != 'https' or not url.hostname or url.username is not None or (port is not None and port == 0):
+        raise DomainError('Release documentation URL must be an absolute HTTPS URL')
+    return value
+
 PROJECT_KEY_REF = re.compile(r'[A-Za-z][A-Za-z0-9_]{1,15}')
 ISSUE_KEY_REF = re.compile(r'([A-Za-z][A-Za-z0-9_]{1,15})-(\d{1,9})')
 
@@ -163,7 +193,12 @@ class Store:
             def foreign_keys(connection,record): connection.execute('PRAGMA foreign_keys=ON')
         self.Session=sessionmaker(self.engine,expire_on_commit=False)
     def initialize(self):
-        Base.metadata.create_all(self.engine)
+        with self.engine.begin() as connection:
+            if connection.dialect.name == 'sqlite':
+                # Keep the column check and additive DDL serialized and transactional.
+                connection.exec_driver_sql('BEGIN IMMEDIATE')
+            self.upgrade_release_schema(connection)
+            Base.metadata.create_all(connection)
         try:
             with self.tx() as s:
                 if s.get(DependencyGraph, 1) is None:
@@ -183,6 +218,28 @@ class Store:
             if error.status != 409:
                 raise
             self.initialize_project_keys()
+
+    @staticmethod
+    def upgrade_release_schema(connection):
+        schema = inspect(connection)
+        if not schema.has_table('issues') or any(
+            column['name'] == 'release_id' for column in schema.get_columns('issues')
+        ):
+            return
+
+        # create_all adds tables but does not change existing issue columns.
+        connection.execute(CreateTable(Release.__table__, if_not_exists=True))
+        if connection.dialect.name == 'sqlite':
+            connection.exec_driver_sql(
+                'ALTER TABLE issues ADD COLUMN release_id VARCHAR(36) REFERENCES releases (id)'
+            )
+            connection.exec_driver_sql('CREATE INDEX ix_issues_release_id ON issues (release_id)')
+        else:
+            connection.exec_driver_sql(
+                'ALTER TABLE issues ADD COLUMN IF NOT EXISTS release_id VARCHAR(36) NULL, '
+                'ADD INDEX IF NOT EXISTS ix_issues_release_id (release_id), '
+                'ADD CONSTRAINT fk_issues_release FOREIGN KEY IF NOT EXISTS (release_id) REFERENCES releases (id)'
+            )
 
     def initialize_project_keys(self):
         with self.tx() as s:
@@ -314,6 +371,62 @@ class Store:
             return {**self.project_dict(s, project), 'counts': counts, 'total': sum(counts.values()),
                     'epics': [summary(epic) for epic in epics],
                     'next_issue': summary(next_issue) if next_issue else None}
+
+    def list_releases(self, project):
+        with self.Session() as session:
+            project_id = self.project(session, project).id
+            rows = session.scalars(select(Release).where(Release.project_id == project_id).order_by(
+                Release.name, Release.id,
+            ))
+            return [serialize(release) for release in rows]
+
+    def create_release(self, project, data, actor='Evan'):
+        if set(data) - {'name', 'docs_url'}:
+            raise DomainError('Unknown release fields')
+        name = clean_text(data.get('name', ''), 120, 'release name', True)
+        docs_url = release_docs_url(data.get('docs_url'))
+        with self.tx() as session:
+            project_id = self.project(session, project).id
+            release = Release(project_id=project_id, name=name, docs_url=docs_url)
+            session.add(release)
+            session.flush()
+            self.log(session, release.id, 'release_created', release.name, actor)
+            return serialize(release)
+
+    def update_release(self, project, release_id, data, version, actor='Evan'):
+        if type(version) is not int or version < 1:
+            raise DomainError('expected_version required')
+        if set(data) - {'name', 'docs_url'}:
+            raise DomainError('Unknown release fields')
+        values = {}
+        if 'name' in data:
+            values['name'] = clean_text(data['name'], 120, 'release name', True)
+        if 'docs_url' in data:
+            values['docs_url'] = release_docs_url(data['docs_url'])
+        with self.tx() as session:
+            project_id = self.project(session, project).id
+            match = (Release.id == release_id, Release.project_id == project_id)
+            updated = session.execute(update(Release).where(*match, Release.version == version).values(
+                **values, version=Release.version + 1,
+            ).execution_options(synchronize_session=False))
+            release = session.scalar(select(Release).where(*match))
+            if release is None:
+                raise DomainError('Release not found', 404)
+            if updated.rowcount != 1:
+                raise DomainError('Release changed; reload before saving', 409)
+            self.log(session, release.id, 'release_updated', json.dumps(values), actor)
+            return serialize(release)
+
+    def issue_release_id(self, session, project_id, value):
+        if value is None:
+            return None
+        if not isinstance(value, str) or not 1 <= len(value) <= 36:
+            raise DomainError('Invalid release_id')
+        release = session.get(Release, value)
+        if release is None or release.project_id != project_id:
+            raise DomainError('Release must belong to the issue project')
+        return release.id
+
     def update_project(self,ref,data,version,actor='Evan'):
         if not isinstance(version,int): raise DomainError('expected_version required')
         if set(data)-{'key','name','description','status','category','owner','source','workspace_key'}:raise DomainError('Unknown project fields')
@@ -342,8 +455,9 @@ class Store:
                     setattr(p,k,choice(v,PROJECT_STATUSES,k) if k=='status' else clean_text(v,limits[k],k,k=='name'))
             p.version+=1;p.updated_at=now();self.log(s,p.id,'project_updated',json.dumps(data),actor);s.flush();return self.project_dict(s, p)
     def _new_issue(self,s,project,data,actor):
-        allowed={'title','description','status','priority','type','owner','due_date','labels','parent_id','source','source_key','resolution'}
+        allowed={'title','description','status','priority','type','owner','due_date','labels','parent_id','source','source_key','resolution','release_id'}
         if set(data)-allowed:raise DomainError('Unknown issue fields')
+        release_id = self.issue_release_id(s, project.id, data.get('release_id'))
         if data.get('source_key'):
             clean_text(data['source_key'],180,'source_key',True)
             existing=s.scalar(select(Issue).where(Issue.source_key==data['source_key']))
@@ -361,7 +475,7 @@ class Store:
             except (TypeError,ValueError):raise DomainError('Invalid due date')
         labels=data.get('labels',[])
         if not isinstance(labels,list) or len(labels)>20 or any(not isinstance(x,str) or len(x)>40 for x in labels):raise DomainError('Invalid labels')
-        i=Issue(project_id=project.id,number=project.next_number,title=clean_text(data.get('title',''),240,'title',True),description=clean_text(data.get('description',''),80000,'description'),status=choice(data.get('status','backlog'),STATUSES,'status'),priority=choice(data.get('priority','medium'),PRIORITIES,'priority'),type=choice(data.get('type','task'),TYPES,'type'),owner=clean_text(data.get('owner','Evan'),80,'owner'),due_date=due,labels=json.dumps(labels),parent_id=parent,source=clean_text(data.get('source',''),20000,'source'),source_key=data.get('source_key'),resolution=clean_text(data.get('resolution',''),40000,'resolution'))
+        i=Issue(project_id=project.id,number=project.next_number,title=clean_text(data.get('title',''),240,'title',True),description=clean_text(data.get('description',''),80000,'description'),status=choice(data.get('status','backlog'),STATUSES,'status'),priority=choice(data.get('priority','medium'),PRIORITIES,'priority'),type=choice(data.get('type','task'),TYPES,'type'),owner=clean_text(data.get('owner','Evan'),80,'owner'),due_date=due,labels=json.dumps(labels),parent_id=parent,release_id=release_id,source=clean_text(data.get('source',''),20000,'source'),source_key=data.get('source_key'),resolution=clean_text(data.get('resolution',''),40000,'resolution'))
         project.next_number+=1;s.add(i);s.flush();self.log(s,i.id,'issue_created',i.title,actor);return i
     def create_issue(self,project,data,actor='Evan'):
         with self.tx() as s:
@@ -375,7 +489,7 @@ class Store:
                 if not isinstance(task,dict) or set(task)-{'title','description','source_key'}:raise DomainError('Invalid subtask')
                 i=self._new_issue(s,p,{**task,'parent_id':parent.id},actor);result.append(self.issue_dict(s,i))
             return result
-    def list_issues(self,project=None,status=None,q='',limit=200,offset=0,workspace=None,*,exact_key=None,summary=None):
+    def list_issues(self,project=None,status=None,q='',limit=200,offset=0,workspace=None,*,exact_key=None,summary=None,release_id=None):
         if not 1<=limit<=500 or offset<0:raise DomainError('Invalid pagination')
         if len(q)>200 or summary is not None and len(summary)>200:raise DomainError('Search is too long')
         with self.Session() as s:
@@ -389,6 +503,7 @@ class Store:
                 st = st.where(workspace_key == self.workspace(s, workspace).key)
             if project:st=st.where(Issue.project_id==self.project(s,project).id)
             if status:st=st.where(Issue.status==choice(status,STATUSES,'status'))
+            if release_id is not None:st=st.where(Issue.release_id==release_id)
             if exact_key is not None:
                 match = re.fullmatch(r'([A-Za-z][A-Za-z0-9_]{1,15})-([0-9]{1,18})', exact_key)
                 if not match:
@@ -425,7 +540,7 @@ class Store:
         with self.Session() as s:
             i=self.issue(s,ref);d=self.issue_dict(s,i);d['comments']=[serialize(c) for c in s.scalars(select(Comment).where(Comment.issue_id==i.id).order_by(Comment.created_at,Comment.id))];d['subtasks']=[self.issue_dict(s,c) for c in s.scalars(select(Issue).where(Issue.parent_id==i.id).order_by(Issue.number))];d['links']=[{**serialize(link),'other':self.issue_dict(s,s.get(Issue,link.issue_b if link.issue_a==i.id else link.issue_a))} for link in s.scalars(select(Link).where(or_(Link.issue_a==i.id,Link.issue_b==i.id)))];d['activity']=[serialize(a) for a in s.scalars(select(Activity).where(Activity.entity_id==i.id).order_by(Activity.id.desc()).limit(100))];return d
     def update_issue(self,ref,data,version,actor='Evan'):
-        allowed={'title','description','status','priority','type','owner','due_date','labels','resolution','source'}
+        allowed={'title','description','status','priority','type','owner','due_date','labels','resolution','source','release_id'}
         if set(data)-allowed:raise DomainError('Unknown issue fields')
         if not isinstance(version,int):raise DomainError('expected_version required')
         with self.tx() as s:
@@ -441,6 +556,8 @@ class Store:
                         try:dt.date.fromisoformat(v)
                         except (TypeError,ValueError):raise DomainError('Invalid due date')
                     else:v=None
+                elif k=='release_id':
+                    v = self.issue_release_id(s, i.project_id, v)
                 else:
                     limits={'title':240,'description':80000,'resolution':40000,'source':20000,'owner':80}
                     v=clean_text(v,limits[k],k,k=='title')
@@ -451,7 +568,7 @@ class Store:
         with self.tx() as s:
             i=self.issue(s,ref);c=Comment(issue_id=i.id,body=body,author=actor);s.add(c);self.log(s,i.id,'comment_added','',actor);s.flush();return serialize(c)
     def export(self):
-        with self.Session() as s:return {table.__tablename__:[serialize(r) for r in s.scalars(select(table))] for table in (Workspace,ProjectWorkspace,Project,Issue,Comment,Activity,Link)}
+        with self.Session() as s:return {table.__tablename__:[serialize(r) for r in s.scalars(select(table))] for table in (Workspace,ProjectWorkspace,Project,Release,Issue,Comment,Activity,Link)}
 
     def link_issues(self,source,target,kind='related',actor='Evan'):
         choice(kind,('related','blocks'),'link kind')

@@ -14,6 +14,8 @@ import {
   Empty,
   Login,
   ProjectForm,
+  ProjectReleases,
+  ReleaseForm,
   IssueForm,
   Modal,
   IssueDetails,
@@ -127,6 +129,10 @@ function WorkspaceApp() {
   const [issueCount, setIssueCount] = React.useState(0);
   const [loadedIssueScope, setLoadedIssueScope] = React.useState(null);
   const [projectId, setProjectId] = React.useState(null);
+  const [releaseFilter, setReleaseFilter] = React.useState(null);
+  const [releaseCatalog, setReleaseCatalog] = React.useState(null);
+  const [releaseReload, setReleaseReload] = React.useState(0);
+  const [editingRelease, setEditingRelease] = React.useState(null);
   const [view, setView] = React.useState("portfolio");
   const [search, setSearch] = React.useState("");
   const [issueStatus, setIssueStatus] = React.useState("all");
@@ -141,11 +147,17 @@ function WorkspaceApp() {
   const [movingProject, setMovingProject] = React.useState(false);
   const projectNavigation = React.useRef(null);
   const routeLoading = route !== resolvedRoute;
+  const releaseId = releaseFilter?.projectId === projectId ? releaseFilter.id : null;
+  const projectCatalog = releaseCatalog?.projectId === projectId ? releaseCatalog : null;
+  const releases = projectCatalog?.items ?? [];
+  const releasesLoading = Boolean(projectId) && (!projectCatalog || projectCatalog.loading);
+  const releasesError = projectCatalog?.error ?? "";
   const issueScope = JSON.stringify([
     workspaceKey,
     projectId,
     issueStatus,
     search,
+    releaseId,
   ]);
   const visibleIssues = loadedIssueScope === issueScope ? issues : [];
   const visibleIssueCount = loadedIssueScope === issueScope ? issueCount : 0;
@@ -211,6 +223,29 @@ function WorkspaceApp() {
     setModal("issue");
   }
 
+  function filterRelease(id) {
+    setReleaseFilter(id ? { projectId, id } : null);
+  }
+
+  function startRelease(release = null) {
+    setEditingRelease(release);
+    setModal("release");
+  }
+
+  function recordRelease(release) {
+    setReleaseCatalog((current) => {
+      if (current?.projectId !== release.project_id) return current;
+      const items = current.items.some((item) => item.id === release.id)
+        ? current.items.map((item) => item.id === release.id ? release : item)
+        : [...current.items, release];
+      return { ...current, items, error: "" };
+    });
+  }
+
+  function reloadReleases() {
+    setReleaseReload((count) => count + 1);
+  }
+
   async function copyIssueLink() {
     try {
       await navigator.clipboard.writeText(location.origin + location.pathname);
@@ -240,6 +275,7 @@ function WorkspaceApp() {
         limit: "500",
       });
       if (projectId) query.set("project", projectId);
+      if (releaseId) query.set("release_id", releaseId);
       if (issueStatus !== "all") query.set("status", issueStatus);
       if (search) query.set("q", search);
       const result = await request(`/issues?${query}`, { signal });
@@ -323,7 +359,9 @@ function WorkspaceApp() {
           if (route === currentLocation()) history.replaceState(null, "", canonical);
         }
         setWorkspaceKey(record?.workspace_key ?? workspace);
-        setProjectId(record ? (record.project_id ?? record.id) : null);
+        const nextProject = record ? (record.project_id ?? record.id) : null;
+        setProjectId(nextProject);
+        setReleaseFilter((active) => active?.projectId === nextProject ? active : null);
         setIssueId(match?.[1] === "issue" ? record.id : null);
         setView(nextView);
         setSearch(match?.[1] === "issue" ? "" : link.searchParams.get("q") ?? "");
@@ -332,6 +370,7 @@ function WorkspaceApp() {
         if (controller.signal.aborted) return;
         setWorkspaceKey(workspace);
         setProjectId(null);
+        setReleaseFilter(null);
         setIssueId(null);
         setView("portfolio");
         setError(failure.message);
@@ -363,6 +402,32 @@ function WorkspaceApp() {
   }, [projectId, projects, routeLoading]);
 
   React.useEffect(() => {
+    if (!session || !projectId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setReleaseCatalog((current) => ({
+      projectId,
+      items: current?.projectId === projectId ? current.items : [],
+      loading: true,
+      error: "",
+    }));
+    request(`/projects/${projectId}/releases`, { signal })
+      .then((items) => {
+        if (!signal.aborted) setReleaseCatalog({ projectId, items, loading: false, error: "" });
+      })
+      .catch((failure) => {
+        if (!signal.aborted) {
+          setReleaseCatalog((current) => ({
+            ...current,
+            loading: false,
+            error: failure.message,
+          }));
+        }
+      });
+    return () => controller.abort();
+  }, [session, projectId, issueId, releaseReload]);
+
+  React.useEffect(() => {
     if (!session || routeLoading || issueId) return;
     const controller = new AbortController();
     const timer = setTimeout(() => loadIssues(controller.signal), 180);
@@ -376,6 +441,7 @@ function WorkspaceApp() {
     projectId,
     search,
     issueStatus,
+    releaseId,
     routeLoading,
     issueId,
   ]);
@@ -750,6 +816,10 @@ function WorkspaceApp() {
                           close: closeIssue,
                           onChange: refresh,
                           onSelect: openIssue,
+                          releases,
+                          releasesLoading,
+                          releasesError,
+                          onRetryReleases: reloadReleases,
                         },
                         issueId,
                       )
@@ -1132,6 +1202,17 @@ function WorkspaceApp() {
                                         }),
                                       ],
                                     }),
+                                  project &&
+                                    elements.jsx(ProjectReleases, {
+                                      releases,
+                                      releaseId,
+                                      loading: releasesLoading,
+                                      error: releasesError,
+                                      onFilter: filterRelease,
+                                      onCreate: () => startRelease(),
+                                      onEdit: startRelease,
+                                      onRetry: reloadReleases,
+                                    }),
                                   elements.jsxs(`div`, {
                                     className: `issue-toolbar`,
                                     children: [
@@ -1182,7 +1263,7 @@ function WorkspaceApp() {
                                           elements.jsxs(`span`, {
                                             children: [
                                               visibleIssueCount,
-                                              ` issues`,
+                                              visibleIssueCount === 1 ? " issue" : " issues",
                                               visibleIssueCount > 500
                                                 ? ` · first 500 shown`
                                                 : ``,
@@ -1275,7 +1356,7 @@ function WorkspaceApp() {
                                                     }),
                                                   ],
                                                 }),
-                                                issues
+                                                visibleIssues
                                                   .filter((t) => t.status === e)
                                                   .map((e) =>
                                                     elements.jsxs(
@@ -1425,8 +1506,12 @@ function WorkspaceApp() {
                                               e.id,
                                             ),
                                           ),
-                                          !visibleIssues.length &&
-                                            elements.jsx(Empty, {}),
+                                          loadedIssueScope === issueScope &&
+                                            !visibleIssues.length &&
+                                            elements.jsx(Empty, releaseId ? {
+                                              title: "No matching issues",
+                                              body: "Try another release or status filter.",
+                                            } : {}),
                                         ],
                                       }),
                                   project?.source &&
@@ -1495,6 +1580,21 @@ function WorkspaceApp() {
                   workspaceKey,
                   onCreated: async (e) => {
                     (setModal(null), await loadProjects(), navigate(e.id));
+                  },
+                }),
+              }),
+            modal === "release" && project &&
+              elements.jsx(Modal, {
+                title: editingRelease ? "Edit release" : "Create a release",
+                close: () => setModal(null),
+                children: elements.jsx(ReleaseForm, {
+                  project: project.id,
+                  release: editingRelease,
+                  onReloaded: recordRelease,
+                  onSaved: (release) => {
+                    recordRelease(release);
+                    reloadReleases();
+                    setModal(null);
                   },
                 }),
               }),
