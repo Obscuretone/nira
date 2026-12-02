@@ -2,6 +2,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
@@ -17,6 +18,32 @@ class WorkspaceTests(unittest.TestCase):
         self.config = dict(database_url=f'sqlite:///{path}', origin='http://localhost',
                            username='owner', password_hash=password_hash('workspace-fixture'),
                            path_prefix='', secure_cookie=False)
+
+    def test_record_summaries_return_only_requested_ids_and_fields(self):
+        app = create_app(self.config)
+        store = app.state.store
+        self.addCleanup(store.engine.dispose)
+        raw_token = 'summary-read-fixture'
+        with store.tx() as database:
+            database.add(Token(name='Summary', digest=digest(raw_token), scope='read'))
+        visible = store.create_project({'key': 'HOME', 'name': 'Household', 'description': 'Internal project notes'})
+        hidden = store.create_project({'key': 'LAB', 'name': 'Lab'})
+        epic = store.create_issue('HOME', {'title': 'Restore archive', 'description': 'Internal notes', 'type': 'epic'})
+        store.create_issue('LAB', {'title': 'Separate work'})
+        headers = {'Authorization': f'Bearer {raw_token}'}
+        with TestClient(app, base_url='http://localhost') as client:
+            self.assertEqual(client.get('/api/record-summaries', params={'project': visible['id']}).status_code, 401)
+            response = client.get('/api/record-summaries', params=[
+                ('project', visible['id']), ('project', str(uuid4())), ('issue', epic['id']), ('issue', hidden['id']),
+            ], headers=headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {
+                'projects': [{'id': visible['id'], 'key': 'HOME', 'title': 'Household', 'type': 'project'}],
+                'issues': [{'id': epic['id'], 'key': 'HOME-1', 'title': 'Restore archive', 'type': 'epic'}],
+            })
+            self.assertEqual(client.get('/api/record-summaries', params={'project': 'HOME'}, headers=headers).status_code, 422)
+            excessive = [('project', visible['id'])] * 101
+            self.assertEqual(client.get('/api/record-summaries', params=excessive, headers=headers).status_code, 400)
 
     def test_upgrade_groups_legacy_projects_and_preserves_explicit_moves(self):
         store = Store(self.config['database_url'])
