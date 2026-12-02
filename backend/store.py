@@ -361,6 +361,22 @@ class Store:
             total=s.scalar(select(func.count()).select_from(st.subquery()))
             rows=s.execute(st.order_by(Issue.updated_at.desc(),Issue.id).offset(offset).limit(limit))
             return {'items':[self.issue_dict(s,i,key) for i,key in rows],'total':total,'limit':limit,'offset':offset}
+    def record_summaries(self, projects, issues):
+        with self.Session() as session:
+            project_rows = session.execute(
+                select(Project.id, Project.key, Project.name).where(Project.id.in_(projects))
+            ) if projects else ()
+            issue_rows = session.execute(
+                select(Issue.id, Project.key, Issue.number, Issue.title, Issue.type)
+                .join(Project, Project.id == Issue.project_id).where(Issue.id.in_(issues))
+            ) if issues else ()
+            return {
+                'projects': [{'id': target, 'key': key, 'title': title, 'type': 'project'}
+                             for target, key, title in project_rows],
+                'issues': [{'id': target, 'key': f'{key}-{number}', 'title': title, 'type': kind}
+                           for target, key, number, title, kind in issue_rows],
+            }
+
     def get_issue(self,ref):
         with self.Session() as s:
             i=self.issue(s,ref);d=self.issue_dict(s,i);d['comments']=[serialize(c) for c in s.scalars(select(Comment).where(Comment.issue_id==i.id).order_by(Comment.created_at,Comment.id))];d['subtasks']=[self.issue_dict(s,c) for c in s.scalars(select(Issue).where(Issue.parent_id==i.id).order_by(Issue.number))];d['links']=[{**serialize(link),'other':self.issue_dict(s,s.get(Issue,link.issue_b if link.issue_a==i.id else link.issue_a))} for link in s.scalars(select(Link).where(or_(Link.issue_a==i.id,Link.issue_b==i.id)))];d['activity']=[serialize(a) for a in s.scalars(select(Activity).where(Activity.entity_id==i.id).order_by(Activity.id.desc()).limit(100))];return d

@@ -5,7 +5,8 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from html import escape
 from urllib.parse import urlsplit
-from fastapi import FastAPI,Request
+from uuid import UUID
+from fastapi import FastAPI,Query,Request
 from fastapi.responses import JSONResponse,FileResponse,HTMLResponse,RedirectResponse,Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select,delete
@@ -317,6 +318,11 @@ def create_app(config):
         d=await request.json();version=d.pop('expected_version',None);return store.update_project(project,d,version)
     @app.get('/api/issues')
     def issues(project:str|None=None,status:str|None=None,q:str='',limit:int=200,offset:int=0,workspace:str|None=None):return store.list_issues(project,status,q,limit,offset,workspace)
+    @app.get('/api/record-summaries')
+    def record_summaries(project: list[UUID] = Query(default=[]), issue: list[UUID] = Query(default=[])):
+        if not 1 <= len(project) + len(issue) <= 100:
+            raise DomainError('Supply between 1 and 100 project or issue IDs.')
+        return store.record_summaries([str(key) for key in project], [str(key) for key in issue])
     @app.post('/api/projects/{project}/issues',status_code=201)
     async def new_issue(project:str,request:Request):return store.create_issue(project,await request.json())
     @app.get('/api/issues/{issue}')
