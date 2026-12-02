@@ -4,15 +4,18 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from html import escape
+from typing import Annotated
 from urllib.parse import urlsplit
 from fastapi import FastAPI,Request
 from fastapi.responses import JSONResponse,FileResponse,HTMLResponse,RedirectResponse,Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select,delete
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from .store import Store,DomainError,Token,LoginSession,serialize
+from pydantic import Field
+from .store import Store,DomainError,Token,LoginSession,serialize,STATUSES
 from .markdown import render_markdown
 from .browse import browse_login, browse_project, browse_issue, login_script, passkey_sign_in_url, safe_destination
 
@@ -65,13 +68,43 @@ def create_app(config):
         """Read a project by key or stable ID, with its brief, issue counts, epics and next open issue."""
         return project_detail(project)
     @mcp.tool(annotations=read_annotation)
-    def search_issues(project:str|None=None,status:str|None=None,query:str='',limit:int=100,offset:int=0,workspace:str|None=None)->dict:
-        """Search project issues; page through results using limit and offset."""
-        return store.list_issues(project,status,query,limit,offset,workspace)
+    def search_issues(
+        project: str | None = None,
+        status: str | None = None,
+        query: Annotated[str, Field(max_length=200)] = '',
+        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        workspace: str | None = None,
+    ) -> dict:
+        """Search issue titles, descriptions, project names or an exact issue key.
+
+        Optional filters accept a project key or UUID, a workspace key or a Kanban status.
+        Results are ordered by most recently updated, then UUID. Continue using next_offset
+        with the same filters and limit until has_more is false.
+        """
+        try:
+            page = store.list_issues(project, status, query, limit, offset, workspace)
+        except DomainError as error:
+            recoveries = {
+                'Project not found': 'PROJECT_NOT_FOUND. Use a project key or UUID from list_projects.',
+                'Workspace not found': 'WORKSPACE_NOT_FOUND. Use a workspace key from list_workspaces.',
+                'Invalid status': f"INVALID_STATUS. Use one of {', '.join(STATUSES)}.",
+            }
+            if error.message not in recoveries:
+                raise
+            raise ToolError(recoveries[error.message]) from error
+        next_offset = page['offset'] + page['limit']
+        has_more = next_offset < page['total']
+        return {**page, 'has_more': has_more, 'next_offset': next_offset if has_more else None}
     @mcp.tool(annotations=read_annotation)
     def get_issue(issue:str)->dict:
-        """Read an issue by key (EMH-1) or ID, including subtasks, comments and activity."""
-        return issue_detail(issue)
+        """Read an issue by display key or UUID, including its permalink, subtasks, comments and activity."""
+        try:
+            return issue_detail(issue)
+        except DomainError as error:
+            if error.status != 404:
+                raise
+            raise ToolError('ISSUE_NOT_FOUND. Use a display key or UUID from search_issues.') from error
     @mcp.tool(annotations=write_annotation)
     def create_project(key:str,name:str,description:str='',category:str='Product',status:str='active',request_key:str|None=None,workspace_key:str|None=None)->dict:
         """Create a portfolio project. Reuse request_key to avoid duplicate creations."""
