@@ -4,6 +4,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from html import escape
+from typing import Annotated
 from urllib.parse import urlsplit
 from uuid import UUID
 from fastapi import FastAPI,Query,Request
@@ -12,9 +13,11 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select,delete
 from sqlalchemy.exc import IntegrityError
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from .store import Store,DomainError,Token,LoginSession,BrowserOwner,serialize,ISSUE_KEY_REF,PROJECT_KEY_REF
+from pydantic import Field
+from .store import Store,DomainError,Token,LoginSession,BrowserOwner,serialize,ISSUE_KEY_REF,PROJECT_KEY_REF,STATUSES
 from .jira import BASE as JIRA_PATH, register_jira
 from .markdown import render_markdown
 from .browse import browse_login, browse_signup, browse_project, browse_issue, browse_not_found, login_script, passkey_sign_in_url, safe_destination
@@ -76,13 +79,44 @@ def create_app(config):
         """List target releases belonging to a project."""
         return store.list_releases(project)
     @mcp.tool(annotations=read_annotation)
-    def search_issues(project:str|None=None,status:str|None=None,query:str='',limit:int=100,offset:int=0,workspace:str|None=None,release_id:str|None=None)->dict:
-        """Search issues with optional workspace, project, status, and release filters."""
-        return store.list_issues(project,status,query,limit,offset,workspace,release_id=release_id)
+    def search_issues(
+        project: str | None = None,
+        status: str | None = None,
+        query: Annotated[str, Field(max_length=200)] = '',
+        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        workspace: str | None = None,
+        release_id: str | None = None,
+    ) -> dict:
+        """Search issue titles, descriptions, project names or an exact issue key.
+
+        Optional filters accept a project key or UUID, a workspace key, a Kanban status or a release UUID.
+        Results are ordered by most recently updated, then UUID. Continue using next_offset
+        with the same filters and limit until has_more is false.
+        """
+        try:
+            page = store.list_issues(project, status, query, limit, offset, workspace, release_id=release_id)
+        except DomainError as error:
+            recoveries = {
+                'Project not found': 'PROJECT_NOT_FOUND. Use a project key or UUID from list_projects.',
+                'Workspace not found': 'WORKSPACE_NOT_FOUND. Use a workspace key from list_workspaces.',
+                'Invalid status': f"INVALID_STATUS. Use one of {', '.join(STATUSES)}.",
+            }
+            if error.message not in recoveries:
+                raise
+            raise ToolError(recoveries[error.message]) from error
+        next_offset = page['offset'] + page['limit']
+        has_more = next_offset < page['total']
+        return {**page, 'has_more': has_more, 'next_offset': next_offset if has_more else None}
     @mcp.tool(annotations=read_annotation)
     def get_issue(issue:str)->dict:
-        """Read an issue by key (EMH-1) or ID, including subtasks, comments and activity."""
-        return issue_detail(issue)
+        """Read an issue by display key or UUID, including its permalink, subtasks, comments and activity."""
+        try:
+            return issue_detail(issue)
+        except DomainError as error:
+            if error.status != 404:
+                raise
+            raise ToolError('ISSUE_NOT_FOUND. Use a display key or UUID from search_issues.') from error
     @mcp.tool(annotations=write_annotation)
     def create_project(key:str,name:str,description:str='',category:str='Product',status:str='active',request_key:str|None=None,workspace_key:str|None=None)->dict:
         """Create a portfolio project. Reuse request_key to avoid duplicate creations."""
